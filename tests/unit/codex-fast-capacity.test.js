@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
 
 function streamFromText(text) {
@@ -50,6 +50,32 @@ describe("Codex fast tier and capacity handling", () => {
     const peek = await executor._peekSseTransientError(response);
     expect(peek.accountFallback).toBe(true);
     expect(peek.message).toBe("Selected model is at capacity. Please try a different model.");
+  });
+
+  it("releases startup events while reasoning is still silent", async () => {
+    vi.useFakeTimers();
+    let controller;
+    const encoder = new TextEncoder();
+    const start = 'event: response.created\ndata: {"type":"response.created"}\n\n';
+    const end = 'event: response.completed\ndata: {"type":"response.completed"}\n\n';
+    const upstream = new ReadableStream({ start(c) { controller = c; c.enqueue(encoder.encode(start)); } });
+    let settled = false;
+    const pending = new CodexExecutor()._peekSseTransientError(new Response(upstream)).then(value => { settled = true; return value; });
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(settled).toBe(true);
+      const peek = await pending;
+      const reader = peek.replacementBody.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(start);
+      controller.enqueue(encoder.encode(end));
+      controller.close();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(end);
+      expect((await reader.read()).done).toBe(true);
+    } finally {
+      try { controller.close(); } catch { /* already closed */ }
+      await pending;
+      vi.useRealTimers();
+    }
   });
 
   it("reassembles normal SSE after peeking", async () => {
