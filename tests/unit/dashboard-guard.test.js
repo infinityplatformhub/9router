@@ -37,9 +37,10 @@ const { proxy, __test__ } = await import("../../src/dashboardGuard.js");
 
 const PEER_TOKEN = "peer-token-fixture";
 
-function request(pathname, headers = {}) {
+function request(pathname, headers = {}, method = "GET") {
   const normalizedHeaders = new Headers(headers);
   return {
+    method,
     nextUrl: { pathname, searchParams: new URL(`http://localhost${pathname}`).searchParams },
     headers: normalizedHeaders,
     cookies: { get: vi.fn(() => undefined) },
@@ -213,6 +214,40 @@ describe("dashboard guard public LLM API access", () => {
 
     expect(response).toBe(mocks.nextResponse);
     expect(mocks.validateApiKey).toHaveBeenCalledWith("sk-valid");
+  });
+});
+
+describe("dashboard guard CORS preflight", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
+    mocks.getSettings.mockResolvedValue({ requireLogin: true });
+    mocks.validateApiKey.mockResolvedValue(false);
+    mocks.getConsistentMachineId.mockResolvedValue("cli-token");
+    mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+  });
+
+  it.each(["/v1/chat/completions", "/api/v1/chat/completions", "/v1/models", "/v1beta/models/x:generateContent"])("answers a keyless remote preflight on %s with 204", async (path) => {
+    const response = await proxy(request(path, { host: "routers.example.com", origin: "https://app.example.com", "access-control-request-method": "POST" }, "OPTIONS"));
+
+    expect(response.status).toBe(204);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(response.headers.get("access-control-allow-headers")).toContain("Authorization");
+    expect(response.headers.get("access-control-allow-credentials")).toBeNull();
+    expect(mocks.validateApiKey).not.toHaveBeenCalled();
+  });
+
+  it("still requires the API key for the real remote request", async () => {
+    const response = await proxy(request("/v1/chat/completions", { host: "routers.example.com", origin: "https://app.example.com" }, "POST"));
+
+    expect(response.status).toBe(401);
+  });
+
+  it("does not answer preflight for dashboard or management APIs", async () => {
+    const response = await proxy(request("/api/keys", { host: "routers.example.com", origin: "https://evil.example.com" }, "OPTIONS"));
+
+    expect(response.status).toBe(401);
+    expect(response.headers).toBeUndefined();
   });
 });
 

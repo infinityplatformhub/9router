@@ -138,6 +138,20 @@ export function isLocalRequest(request) {
   return true;
 }
 
+// Preflight for the public LLM API only. Authorization is listed explicitly
+// because the "*" wildcard does not cover it, and credentials stay disabled so
+// no browser cookie (dashboard session) is ever sent cross-origin.
+const CORS_PREFLIGHT_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta",
+  "Access-Control-Max-Age": "600",
+};
+
+function corsPreflightResponse() {
+  return new Response(null, { status: 204, headers: CORS_PREFLIGHT_HEADERS });
+}
+
 function isPublicLlmApi(pathname) {
   return PUBLIC_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
@@ -226,6 +240,9 @@ export async function proxy(request) {
   }
 
   if (isPublicLlmApi(pathname)) {
+    // Browsers send a CORS preflight without credentials, so it can never carry
+    // the API key. Answer it here; the real request is still key-checked below.
+    if (request.method === "OPTIONS") return corsPreflightResponse();
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }
