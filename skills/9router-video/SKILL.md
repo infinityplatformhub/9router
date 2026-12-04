@@ -68,6 +68,25 @@ Download: fetch `video.url` from the `done` response.
 
 Submits, polls with progress, downloads to `video.mp4.part`, atomically renames on success. Ctrl+C cancels cleanly; non-zero exit on failure.
 
+## Grok Web subscription (`gw/grok-video`)
+
+A **Grok Web (Subscription)** connection (pasted grok.com cookie) also serves `POST /v1/videos/generations` with `model: "gw/grok-video"`. This path is **synchronous**: the response is `{"status":"completed","video":{"url":"data:video/mp4;base64,…"}}`, with no `request_id` to poll.
+
+| Field | Required | Notes |
+|---|---|---|
+| `prompt` | yes | motion / scene description |
+| `seconds` | no | default 6 |
+| `size` | no | aspect ratio such as `16:9` (default), `9:16`, `1:1` |
+| `resolution` | no | `480p` (default) or `720p`. 720p needs paid (SuperGrok) video quota; if grok rejects it, 9Router retries once at 480p |
+| `image` | no | reference image for image-to-video: a string with an `https://` URL, a `data:image/…;base64,…` URL, or raw base64 (PNG/JPEG/GIF/WebP/BMP, max 10 MB). `images` (array) also works; only the first image is used |
+
+```bash
+curl -X POST "$NINEROUTER_URL/v1/videos/generations" \
+  -H "Authorization: Bearer $NINEROUTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gw/grok-video","prompt":"The character waves and smiles","image":"https://example.com/character.png","resolution":"720p"}'
+```
+
 ## Notes & limits
 
 - Jobs are **account-bound** upstream: poll with the same connection that created the job (`x-connection-id` header, value from the create response's `x-9router-connection-id`).
