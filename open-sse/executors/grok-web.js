@@ -6,6 +6,8 @@ import { sseChunk } from "../utils/sse.js";
 import { GROK_TLS_USER_AGENT, GrokTlsUnavailableError, grokTlsFetch, isCloudflareChallenge } from "../services/grokTlsClient.js";
 import { buildToolRegistry, buildGrokMessage, mapNativeToolCard, parseClientToolCallMarkup, hasOpenToolCallMarkup } from "./grok-web-tools.js";
 import { buildGrokCookieHeader } from "../utils/webCookieAuth.js";
+import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../translator/concerns/image.js";
+import { MAX_IMAGE_BYTES } from "../config/mediaConfig.js";
 
 const GROK_CHAT_API = PROVIDERS["grok-web"].baseUrl;
 const IMAGE_TURN_TIMEOUT_MS = 170000;
@@ -31,14 +33,27 @@ const MODEL_MAP = {
   "grok-4.20-beta": { grokModel: "grok-4-1-thinking-1129", modelMode: "MODEL_MODE_GROK_420", isThinking: false },
 };
 
-// Grok Imagine free tier renders 480p; 720p exists on paid quota keys but the
-// 480p request is what a logged-out-of-SuperGrok account reliably gets.
+// Every account renders 480p. 720p needs paid (SuperGrok) video720p quota, so
+// it is opt-in per request and falls back to 480p when grok rejects it.
 const GROK_VIDEO_RESOLUTION = "480p";
+const GROK_VIDEO_HD_RESOLUTION = "720p";
 const VIDEO_TURN_TIMEOUT_MS = 300000;
+const GROK_UPLOAD_URL = "https://grok.com/http/upload-file-v2/direct";
+// Base64 of MAX_IMAGE_BYTES plus room for a "data:image/…;base64," prefix.
+const MAX_INLINE_IMAGE_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 64;
 
-/** Grok Imagine video payload — captured from grok.com/imagine submit. */
-function buildGrokVideoPayload({ prompt, size, duration }) {
+/**
+ * Grok Imagine video payload — captured from grok.com/imagine submit. With an
+ * uploaded reference image the same settings go under imageToVideo instead.
+ */
+function buildGrokVideoPayload({ prompt, size, duration, resolutionName, inputAssetId }) {
   const aspectRatio = /^\d{1,2}:\d{1,2}$/.test(String(size || "")) ? String(size) : "16:9";
+  const settings = {
+    prompt,
+    aspectRatio,
+    duration: Number.isFinite(Number(duration)) && Number(duration) > 0 ? Number(duration) : 6,
+    resolutionName,
+  };
   return {
     modelName: "imagine-video-gen",
     message: `${prompt} --mode=custom`,
@@ -46,16 +61,52 @@ function buildGrokVideoPayload({ prompt, size, duration }) {
     enableSideBySide: true,
     sendFinalMetadata: true,
     responseMetadata: { experiments: [], modelConfigOverride: { modelMap: {} } },
-    mediaGenInput: {
-      textToVideo: {
-        prompt,
-        aspectRatio,
-        duration: Number.isFinite(Number(duration)) && Number(duration) > 0 ? Number(duration) : 6,
-        resolutionName: GROK_VIDEO_RESOLUTION,
-      },
-    },
+    mediaGenInput: inputAssetId
+      ? { imageToVideo: { ...settings, inputAssets: [inputAssetId], mode: "custom" } }
+      : { textToVideo: settings },
     kind: "CONVERSATION_KIND_IMAGINE",
   };
+}
+
+async function loadReferenceImage(ref) {
+  const isUrl = /^https?:\/\//i.test(ref);
+  const dataUrl = isUrl ? (await fetchImageAsBase64(ref))?.url : ref;
+  const tooLarge = !isUrl && ref.length > MAX_INLINE_IMAGE_CHARS;
+  const bytes = tooLarge ? Buffer.alloc(0) : Buffer.from(parseDataUri(dataUrl)?.base64 ?? dataUrl ?? "", "base64");
+  const mime = detectImageMime(bytes);
+  if (!mime) {
+    throw Object.assign(
+      new Error("reference image could not be read — send a data URL, raw base64, or a public http(s) URL of a PNG/JPEG/GIF/WebP/BMP image up to 10 MB"),
+      { status: 400 }
+    );
+  }
+  return { bytes, mime };
+}
+
+/** Upload like grok.com/imagine does; the returned fileMetadataId is the video input asset. */
+async function uploadGrokImagineImage({ bytes, mime }, headers, signal) {
+  const form = new FormData();
+  form.append("file", new Blob([bytes], { type: mime }), `reference.${mime.split("/")[1]}`);
+  form.append("file_source", "IMAGINE_SELF_UPLOAD_FILE_SOURCE");
+  const encoded = new Response(form);
+  const uploadHeaders = { ...headers, Accept: "*/*", Referer: "https://grok.com/imagine", "Content-Type": encoded.headers.get("content-type") };
+  delete uploadHeaders["x-xai-request-id"];
+  const res = await grokTlsFetch(GROK_UPLOAD_URL, {
+    method: "POST",
+    headers: uploadHeaders,
+    body: Buffer.from(await encoded.arrayBuffer()),
+    timeoutMs: 60000,
+    signal,
+  });
+  const text = await res.text();
+  let fileMetadataId = null;
+  try { fileMetadataId = JSON.parse(text)?.fileMetadata?.fileMetadataId || null; } catch { /* not JSON */ }
+  if (res.ok && fileMetadataId) return fileMetadataId;
+  throw new Error(
+    isCloudflareChallenge(text)
+      ? "Grok returned a Cloudflare challenge on image upload — re-copy the full Cookie header (with cf_clearance) from a logged-in grok.com browser on this machine"
+      : `grok image upload failed: HTTP ${res.status} ${text.slice(0, 200)}`
+  );
 }
 
 /**
@@ -493,12 +544,16 @@ export class GrokWebExecutor extends BaseExecutor {
    *   cardAttachment JSON-line chunk (progress 100, relative assets.grok.com
    *   path).
    * - video: Grok Imagine turn captured from grok.com/imagine — modelName
-   *   "imagine-video-gen" + mediaGenInput.textToVideo; the mp4 asset URL is
-   *   deep-scanned from the NDJSON reply (exact chunk shape varies).
+   *   "imagine-video-gen" + mediaGenInput.textToVideo, or imageToVideo when
+   *   `images` is given (the first image is uploaded first); the mp4 asset
+   *   URL is deep-scanned from the NDJSON reply (exact chunk shape varies).
    */
-  async generateMedia({ prompt, kind = "image", size, duration, n = 1, credentials, signal, log }) {
+  async generateMedia({ prompt, kind = "image", size, duration, resolution, images, n = 1, credentials, signal, log }) {
     if (kind !== "image" && kind !== "video") throw new Error("Grok Web supports image and video generation only");
     if (!prompt?.trim()) throw new Error("prompt is required for media generation");
+    if (kind === "video" && images?.length > 1) {
+      throw Object.assign(new Error(`grok-video takes one reference image, got ${images.length}`), { status: 400 });
+    }
     // Video quota is ~1/day even on paid tiers — never loop video requests.
     const iterations = kind === "video" ? 1 : Math.max(1, n);
 
@@ -525,8 +580,13 @@ export class GrokWebExecutor extends BaseExecutor {
         "x-statsig-id": generateStatsigId(),
         Cookie: cookieHeader,
       };
-      const payload = kind === "video"
-        ? buildGrokVideoPayload({ prompt, size, duration })
+      const videoInput = kind === "video" ? {
+        prompt, size, duration,
+        resolutionName: String(resolution || "").toLowerCase() === GROK_VIDEO_HD_RESOLUTION ? GROK_VIDEO_HD_RESOLUTION : GROK_VIDEO_RESOLUTION,
+        inputAssetId: images?.length ? await uploadGrokImagineImage(await loadReferenceImage(images[0]), headers, signal) : null,
+      } : null;
+      const payload = videoInput
+        ? buildGrokVideoPayload(videoInput)
         : {
           temporary: true,
           modelName: "grok-4-1-thinking-1129",
@@ -555,11 +615,23 @@ export class GrokWebExecutor extends BaseExecutor {
             screenWidth: 2056, screenHeight: 1329, viewportWidth: 2056, viewportHeight: 1083,
           },
         };
-      const res = await grokTlsFetch(GROK_CHAT_API, {
-        method: "POST", headers, body: JSON.stringify(payload),
+      const send = (body, sendHeaders = headers) => grokTlsFetch(GROK_CHAT_API, {
+        method: "POST", headers: sendHeaders, body: JSON.stringify(body),
         timeoutMs: kind === "video" ? VIDEO_TURN_TIMEOUT_MS : IMAGE_TURN_TIMEOUT_MS, signal,
       });
-      const text = await res.text();
+      let res = await send(payload);
+      let text = await res.text();
+      // Retry only a 4xx refusal. A 429 or 5xx may follow spent quota, and a
+      // second attempt could spend it twice.
+      const hdRefused = res.status >= 400 && res.status < 500 && res.status !== 429 && !isCloudflareChallenge(text);
+      if (videoInput?.resolutionName === GROK_VIDEO_HD_RESOLUTION && hdRefused) {
+        log?.warn?.("GROK-WEB", `720p video rejected (HTTP ${res.status}), retrying at 480p`);
+        res = await send(
+          buildGrokVideoPayload({ ...videoInput, resolutionName: GROK_VIDEO_RESOLUTION }),
+          { ...headers, "x-xai-request-id": crypto.randomUUID() }
+        );
+        text = await res.text();
+      }
       if (!res.ok || isCloudflareChallenge(text)) {
         throw new Error(
           isCloudflareChallenge(text)
