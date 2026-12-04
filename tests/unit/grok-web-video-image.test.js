@@ -133,11 +133,28 @@ describe("grok-web video: reference image", () => {
     await expectImageToVideo(PNG);
   });
 
-  it("uses only the first image", async () => {
+  it("rejects more than one image with a 400 before calling grok", async () => {
     const other = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-    await generate({ images: [PNG.toString("base64"), other.toString("base64")] });
-    expect(uploadCalls()).toHaveLength(1);
-    expect(chatBody().mediaGenInput.imageToVideo.inputAssets).toEqual([FILE_ID]);
+    const err = await generate({ images: [PNG.toString("base64"), other.toString("base64")] }).catch((e) => e);
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/one reference image/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sends the upload without the chat request id header", async () => {
+    await generate({ images: [PNG.toString("base64")] });
+    expect(uploadCalls()[0].init.headers).not.toHaveProperty("x-xai-request-id");
+    expect(chatCalls()[0].init.headers["x-xai-request-id"]).toBeTruthy();
+  });
+
+  it("rejects an inline image over 10 MB with a 400 before calling grok", async () => {
+    const big = Buffer.concat([PNG, Buffer.alloc(10 * 1024 * 1024 + 1024)]).toString("base64");
+    for (const ref of [big, `data:image/png;base64,${big}`]) {
+      const err = await generate({ images: [ref] }).catch((e) => e);
+      expect(err.status).toBe(400);
+      expect(err.message).toMatch(/reference image could not be read/);
+    }
+    expect(calls).toHaveLength(0);
   });
 
   it("fails with a clear error and starts no video when the upload fails", async () => {
@@ -179,6 +196,43 @@ describe("grok-web video: reference image", () => {
   });
 });
 
+describe("grok-web video: image fields through the video core", () => {
+  async function core(fields) {
+    const { handleVideoProxyCore } = await import("open-sse/handlers/videoCore.js");
+    return handleVideoProxyCore({
+      provider: "grok-web",
+      action: "generations",
+      rawBody: JSON.stringify({ model: "gw/grok-video", prompt: "the windmill turns", ...fields }),
+      credentials,
+    });
+  }
+  const dataUrl = `data:image/png;base64,${PNG.toString("base64")}`;
+
+  it.each([
+    ["image", { image: { url: dataUrl } }],
+    ["image_url", { image_url: { url: dataUrl } }],
+    ["images", { images: [{ url: dataUrl }] }],
+  ])("accepts %s in object form", async (_name, fields) => {
+    const result = await core(fields);
+
+    expect(result.success).toBe(true);
+    expect(uploadCalls()).toHaveLength(1);
+    expect(chatBody().mediaGenInput.imageToVideo.inputAssets).toEqual([FILE_ID]);
+  });
+
+  it.each([
+    ["an object without url", { image: { path: "/tmp/a.png" } }],
+    ["a number", { image_url: 42 }],
+    ["a list of unusable entries", { images: [{}, null] }],
+  ])("answers 400 for %s instead of a text-only video", async (_name, fields) => {
+    const result = await core(fields);
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe("grok-web video: resolution", () => {
   it("sends 720p when asked", async () => {
     await generate({ resolution: "720p" });
@@ -205,6 +259,14 @@ describe("grok-web video: resolution", () => {
     expect(chatBody(0).mediaGenInput.imageToVideo.resolutionName).toBe("720p");
     expect(chatBody(1).mediaGenInput.imageToVideo).toEqual({ ...chatBody(0).mediaGenInput.imageToVideo, resolutionName: "480p" });
     expect(uploadCalls()).toHaveLength(1);
+    expect(chatCalls()[1].init.headers["x-xai-request-id"]).not.toBe(chatCalls()[0].init.headers["x-xai-request-id"]);
+  });
+
+  it.each([429, 500, 503])("does not retry 720p at 480p after HTTP %i", async (status) => {
+    chatResponses = [() => new Response("upstream says no", { status })];
+
+    await expect(generate({ resolution: "720p" })).rejects.toThrow(new RegExp(`HTTP ${status}`));
+    expect(chatCalls()).toHaveLength(1);
   });
 
   it("does not retry a rejected 480p request", async () => {

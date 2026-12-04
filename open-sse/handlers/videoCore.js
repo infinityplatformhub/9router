@@ -34,12 +34,18 @@ async function executeExecutorDrivenVideo({ provider, rawBody, credentials, sign
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, `[${provider}] video request requires a prompt`);
   }
 
-  // Image-to-video: accept `image`/`image_url` (string) or `images`/`image_urls` (array)
-  const imageRefs = []
+  // Image-to-video: accept `image`/`image_url` (string or { url }) or `images`/`image_urls` (array)
+  const rawImageRefs = []
     .concat(parsed.image ?? parsed.image_url ?? [])
     .concat(Array.isArray(parsed.images) ? parsed.images : [])
     .concat(Array.isArray(parsed.image_urls) ? parsed.image_urls : [])
+    .filter((ref) => ref !== "");
+  const imageRefs = rawImageRefs
+    .map((ref) => (typeof ref === "string" ? ref : ref?.url))
     .filter((ref) => typeof ref === "string" && ref);
+  if (rawImageRefs.length && !imageRefs.length) {
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST, `[${provider}] image must be a URL or data URL string, or an object with a "url"`);
+  }
 
   const { getExecutor } = await import("../executors/index.js");
   const executor = getExecutor(provider);

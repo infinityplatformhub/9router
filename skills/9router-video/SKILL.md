@@ -77,8 +77,8 @@ A **Grok Web (Subscription)** connection (pasted grok.com cookie) also serves `P
 | `prompt` | yes | motion / scene description |
 | `seconds` | no | default 6 |
 | `size` | no | aspect ratio such as `16:9` (default), `9:16`, `1:1` |
-| `resolution` | no | `480p` (default) or `720p`. 720p needs paid (SuperGrok) video quota; if grok rejects it, 9Router retries once at 480p |
-| `image` | no | reference image for image-to-video: a string with an `https://` URL, a `data:image/…;base64,…` URL, or raw base64 (PNG/JPEG/GIF/WebP/BMP, max 10 MB). `images` (array) also works; only the first image is used |
+| `resolution` | no | `480p` (default) or `720p`. 720p needs paid (SuperGrok) video quota. If grok refuses 720p with a 4xx (not 429), 9Router retries once at 480p |
+| `image` | no | one reference image for image-to-video: an `https://` URL, a `data:image/…;base64,…` URL, or raw base64 (PNG/JPEG/GIF/WebP/BMP, max 10 MB), as a string or as `{ "url": "…" }`. `image_url` and a one-item `images` array also work. More than one image, or an image field without a usable value, gets a 400 |
 
 ```bash
 curl -X POST "$NINEROUTER_URL/v1/videos/generations" \
